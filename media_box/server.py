@@ -29,7 +29,8 @@ from .torrent_client import (
 from . import torrents as search_engine
 from .torrents import CATEGORY_MAP, SEARCH_DIR
 from .tvmaze import TVMazeClient
-from .mover import MEDIA_EXTENSIONS, inspect_payload as _inspect_payload
+from .musicbrainz import MusicBrainzClient, format_artist_credit, pick_best_release
+from .mover import MEDIA_EXTENSIONS, MUSIC_EXTENSIONS, inspect_payload as _inspect_payload
 
 mcp = FastMCP(
     "media-box",
@@ -151,26 +152,42 @@ async def jellyfin_search(query: str, type: str = "") -> str:
 
     Args:
         query: Search term
-        type: Filter by type — "movie", "series", or "episode". Omit to search all.
+        type: Filter by type — "movie", "series", "episode", "artist", "album",
+              "song"/"track"/"audio", or "music". Omit to search all.
     """
     url, key = _jellyfin_config()
-    type_map = {"movie": "Movie", "series": "Series", "episode": "Episode"}
-    item_types = type_map.get(type, "Movie,Series,Episode") if type else "Movie,Series,Episode"
+    type_map = {
+        "movie": "Movie",
+        "series": "Series",
+        "episode": "Episode",
+        "artist": "MusicArtist",
+        "album": "MusicAlbum",
+        "song": "Audio",
+        "track": "Audio",
+        "audio": "Audio",
+        "music": "MusicArtist,MusicAlbum,Audio",
+    }
+    default_types = "Movie,Series,Episode,MusicArtist,MusicAlbum,Audio"
+    item_types = type_map.get(type.strip().lower(), default_types) if type else default_types
 
     async with JellyfinClient(url, key) as client:
         items = await client.search_items(query, item_types=item_types)
 
     rows = []
     for it in items:
+        name = it.get("Name", "")
+        artist = it.get("AlbumArtist", "")
+        if artist and it.get("Type") in ("MusicAlbum", "Audio"):
+            name = f"{artist} — {name}"
         rows.append({
-            "name": it.get("Name", ""),
+            "name": name,
             "type": it.get("Type", ""),
             "year": str(it.get("ProductionYear", "")),
             "id": it.get("Id", ""),
         })
     return format_table(rows, [
-        ("Name", "name", 40),
-        ("Type", "type", 10),
+        ("Name", "name", 45),
+        ("Type", "type", 12),
         ("Year", "year", 6),
         ("ID", "id", 36),
     ])
@@ -221,6 +238,75 @@ async def jellyfin_episodes(series_id: str, season: int = 0) -> str:
     return format_table(rows, [
         ("Ep", "se", 8),
         ("Name", "name", 45),
+        ("ID", "id", 36),
+    ])
+
+
+def _format_duration_ms(ms: Optional[int]) -> str:
+    if not ms or ms <= 0:
+        return ""
+    total_secs = int(round(ms / 1000))
+    m, s = divmod(total_secs, 60)
+    return f"{m}:{s:02d}"
+
+
+@mcp.tool()
+async def jellyfin_albums(artist_id: str) -> str:
+    """List albums for a Jellyfin music artist.
+
+    Args:
+        artist_id: The Jellyfin MusicArtist ID (from jellyfin_search)
+    """
+    url, key = _jellyfin_config()
+    async with JellyfinClient(url, key) as client:
+        albums = await client.get_albums(artist_id)
+
+    rows = []
+    for alb in albums:
+        rows.append({
+            "name": alb.get("Name", ""),
+            "year": str(alb.get("ProductionYear", "")),
+            "id": alb.get("Id", ""),
+        })
+    return format_table(rows, [
+        ("Album", "name", 45),
+        ("Year", "year", 6),
+        ("ID", "id", 36),
+    ])
+
+
+@mcp.tool()
+async def jellyfin_tracks(album_id: str) -> str:
+    """List tracks for a Jellyfin music album.
+
+    Args:
+        album_id: The Jellyfin MusicAlbum ID (from jellyfin_search or jellyfin_albums)
+    """
+    url, key = _jellyfin_config()
+    async with JellyfinClient(url, key) as client:
+        tracks = await client.get_tracks(album_id)
+
+    multi_disc = len({t.get("ParentIndexNumber") or 1 for t in tracks}) > 1
+    rows = []
+    for tr in tracks:
+        disc = tr.get("ParentIndexNumber") or 1
+        num = tr.get("IndexNumber")
+        if isinstance(num, int):
+            pos = f"{disc}-{num:02d}" if multi_disc else f"{num:02d}"
+        else:
+            pos = ""
+        ticks = tr.get("RunTimeTicks") or 0
+        dur = _format_duration_ms(ticks // 10_000) if ticks else ""
+        rows.append({
+            "num": pos,
+            "name": tr.get("Name", ""),
+            "dur": dur,
+            "id": tr.get("Id", ""),
+        })
+    return format_table(rows, [
+        ("#", "num", 6),
+        ("Track", "name", 45),
+        ("Time", "dur", 6),
         ("ID", "id", 36),
     ])
 
@@ -471,8 +557,8 @@ async def torrent_search(
     for the stated resolution) — prefer clean results.
 
     Args:
-        query: Search term (e.g. "The Matrix 1999", "Breaking Bad S03E07", "Breaking Bad S03")
-        category: Filter by category — "movies" or "tv"
+        query: Search term (e.g. "The Matrix 1999", "Breaking Bad S03E07", "Pink Floyd Dark Side of the Moon FLAC")
+        category: Filter by category — "movies", "tv", or "music"
         limit: Maximum number of results to return. 0 means default (50).
         sort: Sort results by "seeders" (default) or "size"
         imdb: Optional IMDb ID (e.g. "tt0903747") for ID-based sources. For TV
@@ -553,12 +639,12 @@ async def torrent_download(
     - Errored — report the error
 
     IMPORTANT: Before downloading, ALWAYS check Jellyfin first (jellyfin_search)
-    to confirm the movie/episode is not already in the library. Do not download duplicates.
+    to confirm the movie/episode/album is not already in the library. Do not download duplicates.
 
     Args:
         number: Result number from torrent_search (e.g. 1, 2, 3)
         timeout: Max seconds to wait for health check (default 120, i.e. 2 minutes)
-        category: Category tag for organizing (e.g. "tv", "movies")
+        category: Category tag for organizing (e.g. "tv", "movies", "music")
         tag: Custom tag for tracking this download
         search_id: Search id from the torrent_search output. Always pass it:
             omitted, it falls back to your most recent search, which on a
@@ -648,12 +734,12 @@ async def torrent_download(
                 ever_had_seeders = True
 
             # Once metadata arrives, look at the file list: executables or no
-            # video at all = fake/unusable -> remove now; archive-only -> warn
+            # expected media at all = fake/unusable -> remove now; archive-only -> warn
             if not payload_checked:
                 files = await client.get_torrent_files(t_hash)
                 if files:
                     payload_checked = True
-                    verdict, detail = _inspect_payload(files)
+                    verdict, detail = _inspect_payload(files, category=category)
                     if verdict == "reject":
                         await client.delete_torrent(t_hash, delete_files=True)
                         return (
@@ -1270,6 +1356,146 @@ async def tvmaze_lookup(imdb: str = "", tvdb: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
+# MusicBrainz tools
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+async def musicbrainz_search_artist(query: str) -> str:
+    """Search for music artists on MusicBrainz.
+
+    Args:
+        query: Artist name to search for (e.g. "Pink Floyd", "Radiohead")
+    """
+    async with MusicBrainzClient() as client:
+        artists = await client.search_artists(query)
+
+    rows = []
+    for a in artists:
+        rows.append({
+            "name": a.get("name", ""),
+            "type": a.get("type", ""),
+            "country": a.get("country", ""),
+            "disambiguation": a.get("disambiguation", ""),
+            "id": a.get("id", ""),
+        })
+    return format_table(rows, [
+        ("Artist", "name", 30),
+        ("Type", "type", 10),
+        ("Country", "country", 8),
+        ("Notes", "disambiguation", 25),
+        ("ID", "id", 36),
+    ])
+
+
+@mcp.tool()
+async def musicbrainz_search_album(query: str, artist: str = "") -> str:
+    """Search for music albums/EPs/singles (release groups) on MusicBrainz.
+
+    Args:
+        query: Album title to search for (e.g. "The Dark Side of the Moon")
+        artist: Optional artist name to narrow results (e.g. "Pink Floyd")
+    """
+    async with MusicBrainzClient() as client:
+        albums = await client.search_albums(query, artist=artist or None)
+
+    rows = []
+    for rg in albums:
+        rows.append({
+            "title": rg.get("title", ""),
+            "artist": format_artist_credit(rg.get("artist-credit")),
+            "year": (rg.get("first-release-date") or "")[:4],
+            "type": rg.get("primary-type", ""),
+            "id": rg.get("id", ""),
+        })
+    return format_table(rows, [
+        ("Album", "title", 35),
+        ("Artist", "artist", 25),
+        ("Year", "year", 6),
+        ("Type", "type", 8),
+        ("ID", "id", 36),
+    ])
+
+
+@mcp.tool()
+async def musicbrainz_artist_albums(artist_id: str) -> str:
+    """List studio albums and EPs for an artist on MusicBrainz.
+
+    Args:
+        artist_id: MusicBrainz artist ID (from musicbrainz_search_artist)
+    """
+    async with MusicBrainzClient() as client:
+        albums = await client.get_artist_albums(artist_id)
+
+    albums.sort(key=lambda rg: rg.get("first-release-date") or "9999")
+    rows = []
+    for rg in albums:
+        rows.append({
+            "title": rg.get("title", ""),
+            "year": (rg.get("first-release-date") or "")[:4],
+            "type": rg.get("primary-type", ""),
+            "id": rg.get("id", ""),
+        })
+    return format_table(rows, [
+        ("Album", "title", 42),
+        ("Year", "year", 6),
+        ("Type", "type", 8),
+        ("ID", "id", 36),
+    ])
+
+
+@mcp.tool()
+async def musicbrainz_tracks(album_id: str) -> str:
+    """Get the canonical tracklist for an album from MusicBrainz.
+
+    Args:
+        album_id: MusicBrainz release-group ID (from musicbrainz_search_album or
+                  musicbrainz_artist_albums) or a specific release ID
+    """
+    async with MusicBrainzClient() as client:
+        releases = await client.get_album_releases(album_id)
+        release = pick_best_release(releases) if releases else await client.get_release(album_id)
+
+    if not release:
+        return f"No release found for ID '{album_id}'"
+
+    title = release.get("title", "")
+    artist = format_artist_credit(release.get("artist-credit"))
+    date = release.get("date", "")
+    media_list = release.get("media") or []
+    multi_disc = len(media_list) > 1
+
+    rows = []
+    for m_idx, medium in enumerate(media_list, 1):
+        disc_pos = medium.get("position") or m_idx
+        for tr in medium.get("tracks") or []:
+            num = tr.get("number") or str(tr.get("position", ""))
+            if str(num).isdigit():
+                num_str = f"{int(num):02d}"
+            else:
+                num_str = str(num)
+            pos = f"{disc_pos}-{num_str}" if multi_disc else num_str
+            rows.append({
+                "num": pos,
+                "title": tr.get("title", ""),
+                "dur": _format_duration_ms(tr.get("length")),
+            })
+
+    header = f"{artist} — {title}" if artist else title
+    if date:
+        header += f" ({date[:4]})"
+    if multi_disc:
+        header += f" [{len(media_list)} discs]"
+
+    table = format_table(rows, [
+        ("#", "num", 6),
+        ("Track", "title", 50),
+        ("Time", "dur", 6),
+    ])
+    return f"{header}\n\n{table}"
+
+
+# ---------------------------------------------------------------------------
 # Mover tools
 # ---------------------------------------------------------------------------
 
@@ -1319,6 +1545,17 @@ def _validate_source(source: Path) -> Optional[str]:
         return (
             f"Error: unrecognised extension '{source.suffix}'. "
             f"Allowed: {', '.join(sorted(MEDIA_EXTENSIONS))}"
+        )
+    return None
+
+
+def _validate_music_source(source: Path) -> Optional[str]:
+    if not source.is_file():
+        return f"Error: source file not found: {source}"
+    if source.suffix.lower() not in MUSIC_EXTENSIONS:
+        return (
+            f"Error: unrecognised music extension '{source.suffix}'. "
+            f"Allowed: {', '.join(sorted(MUSIC_EXTENSIONS))}"
         )
     return None
 
@@ -1543,6 +1780,135 @@ async def mover_tv_batch(
         dest = Path(tv_dir) / show / season_folder / dest_name
         try:
             result = await _copy_file(source_path, dest, force=force)
+            lines.append(f"#{i + 1}: {result}")
+        except Exception as e:
+            lines.append(f"#{i + 1}: ERROR — {e}")
+            errors += 1
+
+    if torrent_hash and errors == 0:
+        cleanup_result = await _cleanup_torrent(torrent_hash)
+        lines.append(cleanup_result)
+    elif torrent_hash and errors > 0:
+        lines.append(f"Torrent cleanup skipped — {errors} error(s) occurred")
+
+    lines.append(f"\n{len(moves) - errors}/{len(moves)} files moved")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def mover_music(
+    source: str,
+    dest_name: str,
+    artist: str,
+    album: str,
+    disc: int = 0,
+    force: bool = False,
+    torrent_hash: str = "",
+) -> str:
+    """Move a single music track or companion file (cover art, lyrics) to the
+    Jellyfin music library with proper naming.
+
+    Creates folder structure:
+        Artist/Album (Year)/01 - Track Title.flac
+    or for multi-disc albums (disc > 0):
+        Artist/Album (Year)/Disc 1/01 - Track Title.flac
+
+    Args:
+        source: Source file path (absolute, or relative to temp download dir)
+        dest_name: Destination filename (e.g. "01 - Speak to Me.flac", "cover.jpg")
+        artist: Artist name (top-level folder)
+        album: Album folder name (e.g. "The Dark Side of the Moon (1973)")
+        disc: Disc number for multi-disc albums (0 = single disc, no Disc subfolder)
+        force: Overwrite if destination already exists
+        torrent_hash: If provided, delete this torrent and its files after moving
+    """
+    (music_dir,) = config.require_env("MUSIC_SAVE_LOCATION")
+    err = _bad_name(artist, "artist") or _bad_name(album, "album") or _bad_name(dest_name, "dest_name")
+    if err:
+        return err
+    source_path = _resolve_source(Path(source))
+
+    err = _validate_music_source(source_path)
+    if err:
+        return err
+
+    base = Path(music_dir) / artist / album
+    dest = base / f"Disc {disc}" / dest_name if disc > 0 else base / dest_name
+
+    result = await _copy_file(source_path, dest, force=force)
+
+    if torrent_hash and not result.startswith("Error:"):
+        cleanup_result = await _cleanup_torrent(torrent_hash)
+        result += f"\n{cleanup_result}"
+
+    return result
+
+
+@mcp.tool()
+async def mover_music_batch(
+    moves: list[dict],
+    artist: str,
+    album: str,
+    disc: int = 0,
+    force: bool = False,
+    torrent_hash: str = "",
+) -> str:
+    """Move multiple music tracks (and optional cover art / lyrics) to the
+    Jellyfin music library in one operation.
+
+    WARNING: Copying lossless albums (FLAC) can take time. Run in a subagent, not the main thread.
+    Use this instead of calling mover_music repeatedly for each track in an album.
+    Creates folder structure:
+        Artist/Album (Year)/<dest_name>
+    or for multi-disc albums (disc > 0):
+        Artist/Album (Year)/Disc <N>/<dest_name>
+
+    Args:
+        moves: List of {"source": "<path>", "dest_name": "<filename>"} objects
+               (optional per-item "disc": <int> overrides the top-level disc).
+               Source paths can be relative to the temp download dir.
+               Example: [{"source": "album/01.flac", "dest_name": "01 - Speak to Me.flac"}, ...]
+        artist: Artist name (top-level folder)
+        album: Album folder name (e.g. "The Dark Side of the Moon (1973)")
+        disc: Default disc number for multi-disc albums (0 = single disc, no Disc subfolder)
+        force: Overwrite if destinations already exist
+        torrent_hash: If provided, delete this torrent and its files after all moves complete
+    """
+    (music_dir,) = config.require_env("MUSIC_SAVE_LOCATION")
+    err = _bad_name(artist, "artist") or _bad_name(album, "album")
+    if err:
+        return err
+
+    base = Path(music_dir) / artist / album
+    lines: list[str] = []
+    errors = 0
+
+    for i, move in enumerate(moves):
+        src = move.get("source", "")
+        dest_name = move.get("dest_name", "")
+        if not src or not dest_name:
+            lines.append(f"#{i + 1}: SKIPPED — missing source or dest_name")
+            errors += 1
+            continue
+        err = _bad_name(dest_name, "dest_name")
+        if err:
+            lines.append(f"#{i + 1}: {err}")
+            errors += 1
+            continue
+
+        source_path = _resolve_source(Path(src))
+        err = _validate_music_source(source_path)
+        if err:
+            lines.append(f"#{i + 1}: {err}")
+            errors += 1
+            continue
+
+        item_disc = move.get("disc", disc) or 0
+        dest = base / f"Disc {item_disc}" / dest_name if item_disc > 0 else base / dest_name
+        try:
+            result = await _copy_file(source_path, dest, force=force)
+            if result.startswith("Error:"):
+                errors += 1
             lines.append(f"#{i + 1}: {result}")
         except Exception as e:
             lines.append(f"#{i + 1}: ERROR — {e}")

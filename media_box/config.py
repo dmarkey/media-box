@@ -153,6 +153,7 @@ TORRENT_DEAD_TIMEOUT = get_env("TORRENT_DEAD_TIMEOUT")  # seconds after which a 
 TEMP_DOWNLOAD_LOCATION = get_env("TEMP_DOWNLOAD_LOCATION", "TEMPORARY_DOWNLOAD_LOCATION")
 TV_SHOWS_SAVE_LOCATION = get_env("TV_SHOWS_SAVE_LOCATION")
 MOVIES_SAVE_LOCATION = get_env("MOVIES_SAVE_LOCATION")
+MUSIC_SAVE_LOCATION = get_env("MUSIC_SAVE_LOCATION")
 
 # Path mapping — the MCP server may see files at different paths than Jellyfin
 # (e.g. NAS mounts, Docker volumes, NFS). LOCAL_PATH is where this server

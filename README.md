@@ -1,6 +1,6 @@
 # media-box
 
-An MCP (Model Context Protocol) server for managing a home media stack — Jellyfin, a built-in BitTorrent client, torrent search, and TVMaze. Gives LLM agents the ability to search for media, download torrents, organize files with Jellyfin naming conventions, and refresh libraries — all through a single set of tools.
+An MCP (Model Context Protocol) server for managing a home media stack — Jellyfin, a built-in BitTorrent client, torrent search, TVMaze, and MusicBrainz. Gives LLM agents the ability to search for movies, TV shows, and music, download torrents, organize files with Jellyfin naming conventions, and refresh libraries — all through a single set of tools.
 
 ## What it does
 
@@ -14,7 +14,7 @@ An LLM connected to this server can handle requests like *"download Breaking Bad
 6. Move and rename files to match Jellyfin conventions
 7. Trigger a library refresh
 
-The server exposes 27 tools across four services. It ships with an `instructions` prompt (`SKILL.md`) that teaches the LLM the full workflow, so it knows how to chain the tools together without extra prompting.
+The server exposes 35 tools across five services. It ships with an `instructions` prompt (`SKILL.md`) that teaches the LLM the full workflow, so it knows how to chain the tools together without extra prompting.
 
 The server runs as a persistent HTTP service (MCP streamable HTTP transport). The torrent client is embedded — downloads keep running and torrents keep seeding even while no MCP client is connected, and session state persists across restarts.
 
@@ -23,7 +23,7 @@ The server runs as a persistent HTTP service (MCP streamable HTTP transport). Th
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/) (recommended) or pip
 - A running [Jellyfin](https://jellyfin.org/) media server
-- Internet access for [TVMaze](https://www.tvmaze.com/api) (public API, no key needed)
+- Internet access for [TVMaze](https://www.tvmaze.com/api) and [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API) (public APIs, no keys needed)
 
 Torrent search is built in via [pyackett](https://github.com/dmarkey/pyackett) — no separate Jackett server needed. The torrent client is built in via [libtorrent](https://libtorrent.org/) — no qBittorrent needed.
 
@@ -46,6 +46,7 @@ TORRENT_SEARCH_PROXY=socks5://user:pass@host:1080
 TEMP_DOWNLOAD_LOCATION=/path/to/downloads
 TV_SHOWS_SAVE_LOCATION=/path/to/jellyfin/tv
 MOVIES_SAVE_LOCATION=/path/to/jellyfin/movies
+MUSIC_SAVE_LOCATION=/path/to/jellyfin/music
 
 # MCP server transport (all optional)
 #MCP_TRANSPORT=http        # http (streamable HTTP, default), sse, or stdio
@@ -116,7 +117,7 @@ Two JSON-API sources are searched **in addition** to `TORRENT_INDEXERS`, no conf
 - **Background probes:** every `TORRENT_CANARY_INTERVAL` hours (default 6) each indexer is probed with a broad query — catches sites that answer but never match anything (broken definitions) and lets benched ones recover. Indexer definitions are also refreshed from upstream every 12h.
 - **Merging:** the same torrent from several indexers becomes one row (best seeder count, every source kept); if one site's download link is dead, the next one is used.
 - **Query variants:** if results are thin, simpler variants are tried automatically (`&` → `and`, punctuation stripped, year dropped, season pack instead of episode).
-- **Fake-download check:** once a torrent's file list is known, executables (`.exe`, `.lnk`, `.scr`, ...) or no video at all → removed and reported as REJECTED; archive-only payloads are kept with a warning. Search results are never filtered for quality — suspicious ones get a Note (archive, executable, too small for the resolution) and the model chooses.
+- **Fake-download check:** once a torrent's file list is known, executables (`.exe`, `.lnk`, `.scr`, ...) or no expected media at all (video for movies/TV, audio for music) → removed and reported as REJECTED; archive-only payloads are kept with a warning. Search results are never filtered for quality — suspicious ones get a Note (archive, executable, too small for the resolution) and the model chooses.
 
 ```ini
 TORRENT_API_SOURCES=knaben,eztv-api   # default; "none" disables
@@ -225,9 +226,11 @@ The `torrent_wait` tool blocks until a torrent finishes downloading, which can t
 
 | Tool | Description |
 |------|-------------|
-| `jellyfin_search` | Search the media library by name, with optional type filter (movie/series/episode) |
+| `jellyfin_search` | Search the media library by name, with optional type filter (movie/series/episode/artist/album/song/music) |
 | `jellyfin_libraries` | List all media libraries |
 | `jellyfin_episodes` | List episodes for a series, with optional season filter |
+| `jellyfin_albums` | List albums for a music artist |
+| `jellyfin_tracks` | List tracks for a music album |
 | `jellyfin_refresh` | Trigger a library scan to detect new/removed files |
 | `jellyfin_devices` | List devices that accept remote playback control |
 | `jellyfin_play` | Start playing an item on a remote device |
@@ -257,6 +260,15 @@ The `torrent_wait` tool blocks until a torrent finishes downloading, which can t
 | `tvmaze_seasons` | List seasons with episode counts |
 | `tvmaze_lookup` | Look up a show by IMDB or TVDB ID |
 
+### MusicBrainz
+
+| Tool | Description |
+|------|-------------|
+| `musicbrainz_search_artist` | Search for music artists |
+| `musicbrainz_search_album` | Search for albums, EPs, and singles (optional artist filter) |
+| `musicbrainz_artist_albums` | List studio albums and EPs for an artist |
+| `musicbrainz_tracks` | Get the canonical tracklist for an album |
+
 ### File Mover
 
 | Tool | Description |
@@ -265,6 +277,8 @@ The `torrent_wait` tool blocks until a torrent finishes downloading, which can t
 | `mover_movie` | Move a movie file into the library with Jellyfin naming: `Title (Year)/Title (Year).ext` |
 | `mover_tv` | Move a single TV episode with naming: `Show/Season XX/Show - SXXEXX - Title.ext` |
 | `mover_tv_batch` | Move an entire season of episodes in a single call |
+| `mover_music` | Move a single music track or companion file with naming: `Artist/Album (Year)/[Disc N/]01 - Title.ext` |
+| `mover_music_batch` | Move an entire album of tracks (and cover art / lyrics) in a single call |
 
 ## License
 

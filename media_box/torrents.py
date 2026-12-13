@@ -35,7 +35,7 @@ from .indexer_health import IndexerHealth
 
 logger = logging.getLogger("media_box.torrents")
 
-CATEGORY_MAP = {"movies": 2000, "tv": 5000}
+CATEGORY_MAP = {"movies": 2000, "tv": 5000, "music": 3000}
 SEARCH_DIR = Path(tempfile.gettempdir()) / "media-box" / "searches"
 STATE_DIR = Path.home() / ".config" / "media-box"
 
@@ -213,8 +213,8 @@ async def search(
     active, probes, benched = h.partition(_indexer_ids)
     targets = active + probes
 
-    parsed = parse_query(query)
-    is_tv = category == CATEGORY_MAP["tv"] or parsed.season is not None
+    parsed = ParsedQuery(_clean(query)) if category == CATEGORY_MAP["music"] else parse_query(query)
+    is_tv = category == CATEGORY_MAP["tv"] or (category is None and parsed.season is not None)
     if imdb and not imdb.startswith("tt"):
         imdb = "tt" + imdb
     if not imdb and is_tv and any(t in ID_ONLY_SOURCES for t in targets):

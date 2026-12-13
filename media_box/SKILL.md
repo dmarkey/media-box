@@ -1,22 +1,24 @@
 # Media Box — MCP Server Instructions
 
-You have access to the `media-box` MCP tools for managing media across Jellyfin, torrent search/download, and TVMaze. This document defines how to handle user media requests end-to-end.
+You have access to the `media-box` MCP tools for managing media across Jellyfin, torrent search/download, TVMaze, and MusicBrainz. This document defines how to handle user media requests end-to-end.
 
 > **IMPORTANT — Use `media-box` MCP tools for everything.**
-> All interaction with Jellyfin, torrents, and TVMaze **must** go through the MCP tools listed below. Do **not** use `curl`, `wget`, direct API calls, or any other method to contact these services. Do **not** use shell commands like `mv`, `cp`, `rsync`, or `rm` to move or copy media files — always use `mover_movie` / `mover_tv`. The tools handle authentication, path resolution, error handling, and output formatting. If a tool fails, report the error to the user — do not attempt to work around it.
+> All interaction with Jellyfin, torrents, TVMaze, and MusicBrainz **must** go through the MCP tools listed below. Do **not** use `curl`, `wget`, direct API calls, or any other method to contact these services. Do **not** use shell commands like `mv`, `cp`, `rsync`, or `rm` to move or copy media files — always use `mover_movie` / `mover_tv` / `mover_music`. The tools handle authentication, path resolution, error handling, and output formatting. If a tool fails, report the error to the user — do not attempt to work around it.
 
 ## Available Tools
 
 ```
-jellyfin_search(query, type?)            — search Jellyfin library (type: "movie", "series", "episode")
+jellyfin_search(query, type?)            — search Jellyfin library (type: "movie", "series", "episode", "artist", "album", "song"/"track", "music")
 jellyfin_libraries()                     — list media libraries
 jellyfin_episodes(series_id, season?)    — list episodes for a series
+jellyfin_albums(artist_id)               — list albums for a music artist
+jellyfin_tracks(album_id)                — list tracks for a music album
 jellyfin_refresh()                       — trigger a library scan
 jellyfin_devices()                       — list devices that accept remote playback control
 jellyfin_play(session_id, item_id)       — start playback on a remote device
 jellyfin_command(session_id, command, volume?) — send a playback command (Pause, Stop, Mute, SetVolume + volume 0-100, ...)
 
-torrent_search(query, category?, limit?, sort?, imdb?)  — search all indexers (category: "movies", "tv"; sort: "seeders", "size")
+torrent_search(query, category?, limit?, sort?, imdb?)  — search all indexers (category: "movies", "tv", "music"; sort: "seeders", "size")
 torrent_indexers(reset?, probe?)         — indexer health; use when searches look degraded
 torrent_download(number, timeout?, category?, tag?, search_id?)  — download result #N; returns as soon as health is proven (usually 10-20s, up to ~2 min for slow starters) while the download continues
 torrent_list(filter?, category?, state?)  — list active/completed torrents
@@ -34,10 +36,17 @@ tvmaze_episodes(show_id, season?)        — list episodes
 tvmaze_seasons(show_id)                  — list seasons
 tvmaze_lookup(imdb?, tvdb?)              — lookup by external ID
 
+musicbrainz_search_artist(query)         — search for music artists
+musicbrainz_search_album(query, artist?) — search for albums/EPs/singles
+musicbrainz_artist_albums(artist_id)     — list studio albums & EPs for an artist
+musicbrainz_tracks(album_id)             — get canonical tracklist for an album
+
 mover_list(path?)                        — list files in the temp download location
 mover_movie(source, dest_name, force?, torrent_hash?)  — move a movie file to the library (SLOW — run in subagent)
 mover_tv(source, dest_name, show, season, force?, torrent_hash?)  — move a single TV episode (SLOW — run in subagent)
 mover_tv_batch(moves, show, season, force?, torrent_hash?)  — move multiple TV episodes in one call (SLOW — run in subagent)
+mover_music(source, dest_name, artist, album, disc?, force?, torrent_hash?)  — move a single music track/cover to the library
+mover_music_batch(moves, artist, album, disc?, force?, torrent_hash?)  — move an album of tracks (and cover art) in one call (SLOW — run in subagent)
 ```
 
 ### Torrent search → download flow
@@ -54,7 +63,7 @@ That's it — the tool resolves the download link, adds it to the torrent client
 - **Complete** — small/fast torrents may finish within the window; save path included
 - **DEAD TORRENT (removed)** — no seeders; try the next search result
 - **QUEUED** — waiting for a free download slot (many downloads at once). It starts by itself; do NOT delete or replace it — tell the user it's queued
-- **REJECTED (removed)** — the files were executables or contained no video (fake); try another result
+- **REJECTED (removed)** — the files were executables or contained no expected media (fake); try another result
 - A trailing **WARNING: payload is an archive** — it downloaded, but needs extracting before the mover can import it; tell the user
 - **ERROR / SLOW START** — report to the user and decide together
 
@@ -88,20 +97,21 @@ The user wants to be in the loop at every decision point:
 
 ## Workflow: Handling a User Media Request
 
-When a user asks for a movie or TV show, follow these steps in order. In **manual mode**, confirm with the user before downloading or moving files. In **auto mode**, make the best choice and proceed.
+When a user asks for a movie, TV show, or music, follow these steps in order. In **manual mode**, confirm with the user before downloading or moving files. In **auto mode**, make the best choice and proceed.
 
 ### Step 1 — Identify What They Want
 
 Determine from the request:
 - **Mode**: auto or manual (see Modes section above)
-- **Title** of the movie or show
-- **Type**: movie or TV show (ask if ambiguous)
-- **Scope** (TV only): entire series, a specific season, or specific episodes
+- **Title** of the movie, show, artist, or album
+- **Type**: movie, TV show, or music (ask if ambiguous)
+- **Scope**: for TV — entire series, season, or episodes; for music — discography, album, or specific tracks
 
 ### Step 2 — Check If It Already Exists in Jellyfin
 
 ```
 jellyfin_search(query="Breaking Bad", type="series")
+jellyfin_search(query="Dark Side of the Moon", type="album")
 ```
 
 - If results come back, **tell the user it's already in their library** and show what's there.
@@ -109,12 +119,17 @@ jellyfin_search(query="Breaking Bad", type="series")
   ```
   jellyfin_episodes(series_id="<id>", season=3)
   ```
-- If the user wants episodes that are already present, let them know — no download needed.
-- If some episodes are missing, note exactly which ones are needed and proceed.
+- For music, check existing albums or tracks:
+  ```
+  jellyfin_albums(artist_id="<id>")
+  jellyfin_tracks(album_id="<id>")
+  ```
+- If the user wants content that is already present, let them know — no download needed.
+- If some episodes or tracks are missing, note exactly which ones are needed and proceed.
 
-### Step 3 — Get Metadata from TVMaze (TV Shows Only)
+### Step 3 — Get Metadata (TVMaze for TV / MusicBrainz for Music)
 
-For TV shows, always fetch metadata so you know the correct season/episode structure:
+For TV shows, fetch metadata so you know the correct season/episode structure:
 
 ```
 tvmaze_search(query="Breaking Bad")
@@ -122,7 +137,14 @@ tvmaze_seasons(show_id=169)
 tvmaze_episodes(show_id=169, season=3)
 ```
 
-This tells you how many seasons exist, episode names and airdates, and whether episodes have actually aired yet.
+For music, fetch metadata from MusicBrainz so you know the canonical artist name, album year, and tracklist:
+
+```
+musicbrainz_search_album(query="The Dark Side of the Moon", artist="Pink Floyd")
+musicbrainz_tracks(album_id="<release-group-id>")
+```
+
+This tells you canonical names, track numbers, multi-disc layout, and release years.
 
 ### Step 4 — Search for Torrents
 
@@ -143,6 +165,11 @@ torrent_search(query="Breaking Bad S03", category="tv")
 torrent_search(query="Breaking Bad S03E07", category="tv")
 ```
 
+**For music (album or artist):**
+```
+torrent_search(query="Pink Floyd The Dark Side of the Moon FLAC", category="music")
+```
+
 Reading the results:
 - Duplicates across indexers are already merged ("Knaben +2" = three indexers carry it).
 - The **Note** column flags suspicious rows (`archive`, `executable?`, `small for 1080p`) — prefer clean rows. Results are not pre-filtered; skip anything that's clearly the wrong title.
@@ -152,8 +179,8 @@ Reading the results:
 Pick the best option based on:
 1. **Seeders** — more is better (dead torrents with 0 seeders are already filtered out)
 2. **Size** — reasonable for the content
-3. **Quality** — prefer 1080p WEB-DL or BluRay
-4. **Completeness** — for season packs, prefer complete packs
+3. **Quality** — prefer 1080p WEB-DL or BluRay for video; prefer FLAC (lossless) or 320kbps MP3 for music
+4. **Completeness** — for season packs and albums, prefer complete releases
 
 ### Step 5 — Download
 
@@ -162,7 +189,7 @@ torrent_download(number=3, search_id="a1b2c3", category="tv", tag="breaking-bad-
 ```
 
 - The `number` is from the search results table
-- Use `category="tv"` for TV shows, `category="movies"` for movies
+- Use `category="tv"` for TV shows, `category="movies"` for movies, `category="music"` for music
 - **Always use `tag`** with a short, unique, lowercase label
 - `torrent_download` returns as soon as the torrent proves healthy (usually 10-20 seconds) — the download keeps running in the background. If it reports DOWNLOADING, tell the user it's in progress.
 - **Events**: if your client is subscribed (`subscribe_events`), every torrent you add (or `torrent_watch`) pushes events automatically — `torrent_healthy` when it starts downloading with seeders, `torrent_stalled` if progress dries up (it may recover and re-announce healthy), `torrent_finished` when complete (with `save_path`), and `torrent_dead` if it downloaded nothing for hours and the server removed it (pick another result). You are only notified about torrents you added or watch, never anyone else's. So you do NOT need `torrent_wait` just to learn about completion — use it (in a subagent) only when you must block until completion before a next step (e.g. moving files immediately). Relay a stalled event to the user only if it stays stalled or they're waiting on it; a brief stall that recovers usually isn't worth a message.
@@ -171,7 +198,7 @@ torrent_download(number=3, search_id="a1b2c3", category="tv", tag="breaking-bad-
 
 ### Step 6 — Move Files to Final Destination
 
-> **CRITICAL — `mover_movie`, `mover_tv`, and `mover_tv_batch` copy large files and can take a long time (minutes for multi-GB files). ALWAYS run them in a subagent or background task, NEVER in the main conversation thread.**
+> **CRITICAL — `mover_movie`, `mover_tv`, `mover_tv_batch`, and `mover_music_batch` copy large files and can take a long time (minutes for multi-GB files). ALWAYS run them in a subagent or background task, NEVER in the main conversation thread.**
 
 1. **List the downloaded files:**
    ```
@@ -194,6 +221,20 @@ torrent_download(number=3, search_id="a1b2c3", category="tv", tag="breaking-bad-
      ],
      show="Breaking Bad",
      season=3,
+     torrent_hash="<hash>"
+   )
+   ```
+
+4. **Move music albums** — use `mover_music_batch` for albums (include cover art like `cover.jpg` if present; pass `disc` for multi-disc albums):
+   ```
+   mover_music_batch(
+     moves=[
+       {"source": "album-folder/01.flac", "dest_name": "01 - Speak to Me.flac"},
+       {"source": "album-folder/02.flac", "dest_name": "02 - Breathe (In the Air).flac"},
+       {"source": "album-folder/cover.jpg", "dest_name": "cover.jpg"},
+     ],
+     artist="Pink Floyd",
+     album="The Dark Side of the Moon (1973)",
      torrent_hash="<hash>"
    )
    ```
@@ -226,6 +267,6 @@ jellyfin_search(query="Breaking Bad", type="series")
 10. **Only use tools listed above** — do not invent or guess tool names.
 11. **Never use `sleep` or manual loops** — `torrent_download` and `torrent_wait` handle waiting internally. If `torrent_wait` times out, call it again.
 12. **NEVER call `torrent_wait` in the main conversation thread** — it blocks for minutes to hours. ALWAYS use a subagent or background task so the user can keep chatting. (`torrent_download` is fine in the main thread — it usually returns in seconds, ~2 minutes worst case.)
-13. **NEVER call `mover_movie`, `mover_tv`, or `mover_tv_batch` in the main conversation thread** — file copies can take minutes for large files. Always use a subagent or background task.
+13. **NEVER call `mover_movie`, `mover_tv`, `mover_tv_batch`, or `mover_music_batch` in the main conversation thread** — file copies can take minutes for large files. Always use a subagent or background task.
 14. **Maximum 2 searches per request** — if two searches return no usable results, stop and ask the user.
 15. **Always check Jellyfin BEFORE downloading** — search Jellyfin for the title first. If the movie or episode already exists in the library, do NOT add the torrent. Tell the user it's already there. This avoids wasting bandwidth and disk space on duplicates.

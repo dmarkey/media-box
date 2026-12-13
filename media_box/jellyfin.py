@@ -24,14 +24,16 @@ class JellyfinClient:
             await self.session.close()
 
     async def search_items(
-        self, query: str, item_types: str = "Movie,Series,Episode"
+        self,
+        query: str,
+        item_types: str = "Movie,Series,Episode,MusicArtist,MusicAlbum,Audio",
     ) -> list[dict[str, Any]]:
         url = f"{self.base_url}/Items"
         params = {
             "searchTerm": query,
             "recursive": "true",
             "includeItemTypes": item_types,
-            "fields": "Name,ProductionYear,Type,Overview,PremiereDate,ProviderIds",
+            "fields": "Name,ProductionYear,Type,Overview,PremiereDate,ProviderIds,AlbumArtist,Album,IndexNumber,ParentIndexNumber",
         }
         async with self.session.get(url, params=params) as r:
             r.raise_for_status()
@@ -76,6 +78,51 @@ class JellyfinClient:
                 if (ep.get("ParentIndexNumber") or ep.get("SeasonNumber")) == season
             ]
         return items
+
+    async def _first_user_id(self) -> Optional[str]:
+        url = f"{self.base_url}/Users"
+        async with self.session.get(url) as r:
+            r.raise_for_status()
+            users = await r.json()
+        return users[0]["Id"] if users else None
+
+    async def get_albums(self, artist_id: str) -> list[dict[str, Any]]:
+        user_id = await self._first_user_id()
+        if not user_id:
+            return []
+
+        url = f"{self.base_url}/Users/{user_id}/Items"
+        params = {
+            "AlbumArtistIds": artist_id,
+            "IncludeItemTypes": "MusicAlbum",
+            "Recursive": "true",
+            "Fields": "Name,ProductionYear,AlbumArtist,Type",
+            "SortBy": "PremiereDate,SortName",
+            "SortOrder": "Ascending",
+        }
+        async with self.session.get(url, params=params) as r:
+            r.raise_for_status()
+            data = await r.json()
+            return data.get("Items", [])
+
+    async def get_tracks(self, album_id: str) -> list[dict[str, Any]]:
+        user_id = await self._first_user_id()
+        if not user_id:
+            return []
+
+        url = f"{self.base_url}/Users/{user_id}/Items"
+        params = {
+            "ParentId": album_id,
+            "IncludeItemTypes": "Audio",
+            "Recursive": "true",
+            "Fields": "Name,IndexNumber,ParentIndexNumber,AlbumArtist,RunTimeTicks,Type",
+            "SortBy": "ParentIndexNumber,IndexNumber,SortName",
+            "SortOrder": "Ascending",
+        }
+        async with self.session.get(url, params=params) as r:
+            r.raise_for_status()
+            data = await r.json()
+            return data.get("Items", [])
 
     async def scan_library(self) -> None:
         """Trigger a library scan to detect new/removed files."""
